@@ -11,6 +11,7 @@ import os
 import shutil
 import sys
 import time
+from collections import Counter
 
 import numpy as np
 import torch
@@ -80,6 +81,10 @@ def parse_args():
     p.add_argument("--match_frac", type=float, default=0.0,
                    help="share of instruction-route matching samples in training (design B 4.1 (A)); 0 = none")
     p.add_argument("--match_swap", type=float, default=0.6, help="share of landmark swaps among matching negatives")
+    p.add_argument("--progress", default=None,
+                   help="folder of scripts/progress_labels.py's <source>.json: also ask the progress question (how much "
+                        "of the instruction is done, 5 options; docs/plan_v2/3_progress_stop.md) on the rows it covers")
+    p.add_argument("--progress_frac", type=float, default=0.15, help="share of progress samples in training")
     p.add_argument("--match_synth", type=float, default=0.0,
                    help="with tags: share of matching samples with separable stand-in tags (design B 7.2.3)")
     p.add_argument("--warm_steps", type=int, default=0,
@@ -194,7 +199,8 @@ def predict(model, loader, device):
 
 def evaluate(model, loaders, device):
     """Navigation metrics; with the shuffled-instruction loader, how often the answer stays the same when the
-    instruction is another sample's (near 1 = the instruction is not read, design B 7.2.1); matching accuracy."""
+    instruction is another sample's (near 1 = the instruction is not read, design B 7.2.1); matching accuracy;
+    progress accuracy and its confusion table."""
     labels, probs, _ = predict(model, loaders["nav"], device)
     out = {"val": summarize(labels, probs)}
     if "nav_shuffled_text" in loaders:
@@ -205,6 +211,9 @@ def evaluate(model, loaders, device):
     if "match" in loaders:
         _, mprobs, kinds = predict(model, loaders["match"], device)
         out["val_match"] = T.match_metrics(kinds, mprobs)
+    if "progress" in loaders:
+        plabels, pprobs, _ = predict(model, loaders["progress"], device)
+        out["val_progress"] = T.progress_metrics(plabels, pprobs)
     return out
 
 
@@ -356,16 +365,29 @@ def main():
     train_set = D.NavDataset(train_rows, roots, tok, cfg, augment=True, mirror_prob=args.mirror,
                              teacher=teacher, alpha=args.alpha, negative=negative, negative_prob=args.contrast_prob,
                              poses=poses)
-    match_val = None
+    match_val, aux = None, []
     if args.match_frac > 0:
         train_routes, val_routes = T.routes_from_rows(base_rows), T.routes_from_rows(val_rows)
         match_train = T.MatchDataset(train_routes, roots, tok, cfg, swap_frac=args.match_swap,
                                      synthetic=args.match_synth)
-        train_set = T.Mixed(train_set, match_train, args.match_frac)
+        aux.append((match_train, args.match_frac))
         if val_routes:
             match_val = T.MatchDataset(val_routes, roots, tok, cfg, fixed=True, swap_frac=args.match_swap)
-        print("matching: %d train routes, %d validation routes, %d matching samples per epoch"
-              % (len(train_routes), len(val_routes), train_set.n_aux), flush=True)
+        print("matching: %d train routes, %d validation routes" % (len(train_routes), len(val_routes)), flush=True)
+    progress = None
+    if args.progress:
+        progress = T.load_progress(args.progress, sorted(roots))
+        progress_train = T.ProgressDataset(train_rows, progress, train_set)
+        if not len(progress_train):
+            raise SystemExit("--progress %s: no training row has a distance" % args.progress)
+        aux.append((progress_train, args.progress_frac))
+        print("progress: %d episodes with distances, %d training rows (left out: %s), options %s" % (
+            len(progress), len(progress_train), progress_train.left_out,
+            dict(Counter(T.PROGRESS_KEYS[k] for k in progress_train.labels))), flush=True)
+    train_set = T.Mixed(train_set, aux)
+    if aux:
+        print("auxiliary samples per epoch: %s" % ", ".join("%s %d" % (type(d).__name__, n) for d, n in train_set.parts),
+              flush=True)
     # The same validation samples at every evaluation and in every run that shares the split file.
     val_rows = sorted(val_rows, key=lambda r: r.key)
     if len(val_rows) > args.val_max:
@@ -390,6 +412,11 @@ def main():
                 "nav_shuffled_text": D.NavDataset(shuffled_text(val_rows), roots, tok, cfg, poses=poses)}
     if match_val is not None:
         val_sets["match"] = match_val
+    if progress is not None:
+        progress_val = T.ProgressDataset(val_rows, progress, val_sets["nav"])
+        if len(progress_val):
+            val_sets["progress"] = progress_val
+        print("progress validation: %d of the %d validation rows" % (len(progress_val), len(val_rows)), flush=True)
     val_loaders = {k: DataLoader(v, batch_size=args.batch * 2, shuffle=False, collate_fn=collate,
                                  num_workers=min(args.workers, 4)) for k, v in val_sets.items()}
     steps_per_epoch = len(train_loader) // args.grad_accum

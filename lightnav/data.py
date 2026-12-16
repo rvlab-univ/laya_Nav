@@ -403,6 +403,22 @@ class NavDataset(Dataset):
         """`(ids, markers)` of `[CLS] question [SEP] [MASK] option ... [SEP] state [SEP]`, without any image."""
         return encode_text(self.tok, self.question, instruction, self.cfg.text_max_len, self.cfg.head_max_len)
 
+    def view(self, r: Row, flip: bool = False) -> Dict:
+        """What the robot sees at row `r`: its frames (images or stored features), their slots and, with `poses`,
+        their poses relative to the current frame; left-right mirrored when `flip`."""
+        frames, slots = load_frames(self.image_roots[r.source], r.prefix, r.n_frames, self.transform,
+                                    self.cfg.num_frames, flip)
+        out = {frames_key(frames): frames, "slots": slots}
+        if self.poses is not None:
+            from .pose import mirrored, relative
+
+            walk = self.poses["%s:%s" % (r.source, r.episode)]
+            p = walk[[f for f in frame_slots(r.n_frames, self.cfg.num_frames) if f >= 0]]
+            if flip:
+                p = mirrored(p)
+            out["poses"] = relative(p, p[-1])
+        return out
+
     def __getitem__(self, i):
         r = self.rows[i]
         instruction, label, flip = r.instruction, r.label, False
@@ -413,20 +429,10 @@ class NavDataset(Dataset):
                 instruction, label, flip = mirrored, MIRROR[label], True
                 if teacher is not None:
                     teacher = teacher[MIRROR]
-        pixels, slots = load_frames(self.image_roots[r.source], r.prefix, r.n_frames, self.transform,
-                                    self.cfg.num_frames, flip)
         ids, markers = self.encode_text(instruction)
-        out = {"ids": ids, "markers": markers, frames_key(pixels): pixels, "slots": slots,
+        out = {"ids": ids, "markers": markers, **self.view(r, flip),
                "target": target_distribution(label, teacher, self.alpha), "label": label, "key": r.key,
                "mirrored": flip}
-        if self.poses is not None:
-            from .pose import mirrored, relative
-
-            walk = self.poses["%s:%s" % (r.source, r.episode)]
-            p = walk[[f for f in frame_slots(r.n_frames, self.cfg.num_frames) if f >= 0]]
-            if flip:
-                p = mirrored(p)
-            out["poses"] = relative(p, p[-1])
         if self.negative is not None and self.negative_prob > 0 and random.random() < self.negative_prob:
             rng = random.Random(random.getrandbits(64))
             neg = self.negative(r, rng)

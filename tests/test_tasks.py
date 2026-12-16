@@ -99,7 +99,7 @@ def test_mixed_batch_masks_the_unused_options(tok, tmp_path):
     cfg = model.cfg
     nav = NavDataset(rows, roots, tok, cfg)
     match = T.MatchDataset(T.routes_from_rows(rows), roots, tok, cfg, fixed=True)
-    mixed = T.Mixed(nav, match, 0.25)
+    mixed = T.Mixed(nav, [(match, 0.25)])
     assert len(mixed) == len(nav) + round(len(nav) / 3)
     batch = collate([nav[0], match[1], nav[3]], tok.pad_token_id)
     assert batch["marker_pos"].shape == (3, NUM_ACTIONS)
@@ -189,3 +189,82 @@ def test_contrast_pass_reuses_the_right_frames(tok, tmp_path):
     loss.backward()
     assert batch["neg_input_ids"].shape[0] == 2
     assert "sofa" in tok.decode(batch["input_ids"][0]) and "sofa" not in tok.decode(batch["neg_input_ids"][0])
+
+
+# ------------------------------------------------------------------------------------ progress question
+
+def test_progress_label_follows_the_distance_left():
+    quarter, half, more, almost, goal = range(5)
+    assert T.PROGRESS_KEYS == ["quarter", "half", "more", "almost", "goal"]
+    # 20 m to the goal at the start, 17 m to its 3 m radius: quarters of those 17 m
+    got = [T.progress_label(d, 20.0) for d in (25.0, 16.0, 14.9, 11.5, 7.3, 7.25, 3.0, 2.9)]
+    assert got == [quarter, quarter, half, more, more, almost, almost, goal]
+    assert T.progress_label(1.0, 2.0) == goal and T.progress_label(3.5, 2.0) == quarter    # started inside it
+
+
+PROGRESS = {
+    # episode 1: decisions at frames 0, 3, 6, 8 (10 m, 8 m, 5 m, 2.5 m from the goal: 0, 2/7, 5/7 of the way to 3 m)
+    "r2r:1": (10.0, [10.0, 9.5, 9.0, 8.0, 7.0, 6.0, 5.0, 4.0, 2.5]),
+    # episode 3: its stop is 3.5 m from the goal, so the replay and the answers disagree: left out
+    "r2r:3": (6.0, [6.0, 5.5, 5.0, 4.5, 3.5]),
+}
+
+
+def _progress(tok, tmp_path, mirror_prob=0.0):
+    from lightnav.data import episode_poses
+
+    rows, roots = write_episodes(tmp_path, EPISODES)
+    model = tiny_model(tok).eval()
+    nav = NavDataset(rows, roots, tok, model.cfg, mirror_prob=mirror_prob, poses=episode_poses(rows))
+    return rows, nav, T.ProgressDataset(rows + rows, PROGRESS, nav), model
+
+
+def test_progress_samples_ask_about_the_current_frame(tok, tmp_path):
+    rows, nav, ds, model = _progress(tok, tmp_path)
+    quarter, half, more, goal = 0, 1, 2, 4
+    assert [r.key for r in ds.rows] == ["r2r:1-%d" % k for k in range(4)]          # copies count once
+    assert [ds[i]["label"] for i in range(4)] == [quarter, half, more, goal]
+    assert ds.left_out == {"rows without a distance": 8, "rows of episodes whose stop is far from the goal": 3}
+    it, same = ds[2], nav[2]
+    assert len(it["markers"]) == 5 and it["target"][more] == 1 and it["target"].sum() == 1
+    assert it["slots"] == same["slots"] and np.allclose(it["poses"], same["poses"])
+    assert it["task"] == "progress" and it["key"] == "progress:r2r:1-2:more"
+    assert "How much of the instruction has the robot done?" in tok.decode(it["ids"])
+    assert len(ds.encode_text("walk past the sofa " * 200)[1]) == 5          # a long instruction keeps the options
+
+    batch = collate([nav[0], it], tok.pad_token_id)
+    assert batch["marker_mask"].sum(-1).tolist() == [NUM_ACTIONS, 5]
+    with torch.no_grad():
+        p = torch.softmax(model(batch), -1)
+    assert torch.allclose(p[1, :5].sum(), torch.tensor(1.0)) and p[1, 5:].max() < 1e-6
+
+
+def test_progress_label_survives_a_mirrored_scene(tok, tmp_path):
+    _, _, ds, _ = _progress(tok, tmp_path, mirror_prob=1.0)
+    it = ds[2]
+    assert it["mirrored"] and it["label"] == 2
+
+
+def test_mixed_takes_several_auxiliary_tasks(tok, tmp_path):
+    rows, nav, progress, _ = _progress(tok, tmp_path)
+    match = T.MatchDataset(T.routes_from_rows(rows), {"r2r": nav.image_roots["r2r"]}, tok, nav.cfg, fixed=True)
+    mixed = T.Mixed(nav, [(match, 0.2), (progress, 0.1), (None, 0.3)])
+    n_match, n_progress = round(len(nav) * 0.2 / 0.7), round(len(nav) * 0.1 / 0.7)
+    assert [n for _, n in mixed.parts] == [n_match, n_progress] and len(mixed) == len(nav) + n_match + n_progress
+    assert mixed[len(nav)]["task"] == "match" and mixed[len(nav) + n_match]["task"] == "progress"
+    with pytest.raises(ValueError):
+        T.Mixed(nav, [(match, 0.6), (progress, 0.5)])
+
+
+def test_progress_metrics_and_training_validation(tok, tmp_path):
+    probs = np.zeros((4, NUM_ACTIONS))
+    probs[[0, 1, 2, 3], [0, 4, 3, 2]] = 1
+    m = T.progress_metrics([0, 4, 4, 2], probs)
+    assert m["acc"] == 0.75 and m["recall"]["goal"] == 0.5 and m["confusion"][4][3] == 1
+
+    from torch.utils.data import DataLoader
+    rows, nav, ds, model = _progress(tok, tmp_path)
+    loaders = {k: DataLoader(v, batch_size=3, collate_fn=lambda b: collate(b, tok.pad_token_id))
+               for k, v in (("nav", nav), ("progress", ds))}
+    out = _train_module().evaluate(model, loaders, torch.device("cpu"))
+    assert out["val"]["n"] == len(nav) and out["val_progress"]["n"] == 4

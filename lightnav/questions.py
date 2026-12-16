@@ -92,3 +92,21 @@ MATCH_QUESTION = {
 }
 MATCH_KEYS: List[str] = list(MATCH_QUESTION["criteria"])
 YES, NO = 0, 1
+
+# Training-only question (docs/plan_v2/3_progress_stop.md): how far along the instruction is the robot? Never asked
+# while driving. The last option is VLN-CE's success radius, the boundary the stop decision has to learn; the others
+# split the way to that radius into quarters (lightnav.tasks.progress_label).
+PROGRESS_QUESTION = {
+    "type": "choice",
+    "instructions": "How much of the instruction has the robot done?",
+    "criteria": {
+        "quarter": "less than a quarter of it",
+        "half": "about half of it, up to a half",
+        "more": "more than half of it",
+        "almost": "almost all of it, the goal is still ahead",
+        "goal": "all of it, the robot is at the goal",
+    },
+}
+PROGRESS_KEYS: List[str] = list(PROGRESS_QUESTION["criteria"])
+GOAL_RADIUS = 3.0          # metres
+PROGRESS_BINS = (0.25, 0.5, 0.75)

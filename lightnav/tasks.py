@@ -13,7 +13,12 @@ This task asks about the instruction directly.
     path (R2R renders each path once per instruction) are recognised by their frame count and action sequence,
     which needs no VLN-CE file on the server.
 - Structural words (door, room, hallway, stairs, wall, floor, ...) are never swapped or put in.
+
+Also the progress question (docs/plan_v2/3_progress_stop.md): how much of the instruction the robot has done at a
+decision, from the geodesic distances that scripts/progress_labels.py replays. Asked in training only.
 """
+import json
+import os
 import random
 import re
 from collections import defaultdict
@@ -23,7 +28,8 @@ import numpy as np
 from torch.utils.data import Dataset
 
 from . import data as D
-from .questions import MATCH_QUESTION, NO, NUM_ACTIONS, YES
+from .questions import (GOAL_RADIUS, MATCH_QUESTION, NO, NUM_ACTIONS, PROGRESS_BINS, PROGRESS_KEYS, PROGRESS_QUESTION,
+                        STOP, YES)
 
 # Landmarks, from the head words of R2R's landmark phrases (laya_base grounding.split_instruction), 2026-11-13.
 # Rooms and objects are kept apart so that a swap does not make the sentence odd ("walk into the piano").
@@ -263,15 +269,20 @@ class OtherInstruction:
 
 
 class Mixed(Dataset):
-    """Navigation samples followed by `aux` samples, `frac` of the whole; a shuffling DataLoader mixes them."""
+    """Navigation samples followed by each auxiliary dataset's samples, `frac` of the whole for each
+    (`parts` = [(dataset, frac), ...]); a shuffling DataLoader mixes them."""
 
-    def __init__(self, nav: Dataset, aux: Optional[Dataset], frac: float):
-        if aux is None or frac <= 0:
-            frac = 0.0
-        if not 0 <= frac < 1:
-            raise ValueError("frac must be in [0, 1), got %r" % (frac,))
-        self.nav, self.aux = nav, aux
-        self.n_aux = int(round(len(nav) * frac / (1 - frac))) if frac > 0 else 0
+    def __init__(self, nav: Dataset, parts: Sequence[Tuple[Dataset, float]]):
+        parts = [(d, f) for d, f in parts if d is not None and f > 0]
+        total = sum(f for _, f in parts)
+        if not 0 <= total < 1:
+            raise ValueError("the auxiliary shares must add up to less than 1, got %r" % (total,))
+        self.nav = nav
+        self.parts = [(d, int(round(len(nav) * f / (1 - total)))) for d, f in parts]
+
+    @property
+    def n_aux(self) -> int:
+        return sum(n for _, n in self.parts)
 
     def __len__(self):
         return len(self.nav) + self.n_aux
@@ -279,7 +290,12 @@ class Mixed(Dataset):
     def __getitem__(self, i):
         if i < len(self.nav):
             return self.nav[i]
-        return self.aux[(i - len(self.nav)) % len(self.aux)]
+        i -= len(self.nav)
+        for d, n in self.parts:
+            if i < n:
+                return d[i % len(d)]
+            i -= n
+        raise IndexError(i)
 
 
 def match_metrics(kinds: Sequence[str], probs: np.ndarray) -> Dict:
@@ -293,3 +309,98 @@ def match_metrics(kinds: Sequence[str], probs: np.ndarray) -> Dict:
         out["acc_" + k] = float(correct[m].mean()) if m.any() else None
         out["n_" + k] = int(m.sum())
     return out
+
+
+# ------------------------------------------------------------------------------------ progress question
+
+def progress_label(dist: float, start: float) -> int:
+    """Option of the progress question at `dist` metres from the goal, for an episode that started `start` metres
+    away: at the goal within VLN-CE's success radius, otherwise by the share of the way to that radius walked,
+    q = (start - dist) / (start - radius) (below 0 when the robot is farther than at the start, and for a start
+    inside the radius: the first option). Measured to the goal itself the "almost" option would hold 1% of R2R's
+    rows, since most episodes start 6-14 m away and 3/4 of that is already inside the radius; to the radius the
+    five options hold 26 / 15 / 15 / 15 / 29%."""
+    if dist < GOAL_RADIUS:
+        return PROGRESS_KEYS.index("goal")
+    q = (start - dist) / (start - GOAL_RADIUS) if start > GOAL_RADIUS else 0.0
+    return sum(q >= b for b in PROGRESS_BINS)
+
+
+def load_progress(folder: str, sources: Sequence[str]) -> Dict[str, Tuple[float, List[float]]]:
+    """`{"<source>:<episode>": (start metres, metres at frame 0, 1, ...)}` from scripts/progress_labels.py's
+    `<folder>/<source>.json`, for the sources that have one."""
+    out = {}
+    for source in sources:
+        path = os.path.join(folder, "%s.json" % source)
+        if os.path.exists(path):
+            with open(path) as f:
+                for ep, v in json.load(f).items():
+                    out["%s:%s" % (source, ep)] = (float(v["start"]), [float(d) for d in v["dist"]])
+    return out
+
+
+class ProgressDataset(Dataset):
+    """Progress-question samples: one per distinct row with a distance at its current frame (`table` from
+    `load_progress`), seeing what the navigation sample of that row sees (`nav`, a lightnav.data.NavDataset over the
+    same image roots, with its poses, augmentation and mirroring). A mirrored scene keeps its label.
+
+    Episodes where a stop answer stands more than the success radius from the goal are left out: there the replay
+    and the answers disagree about where the goal is (9 R2R episodes, 3 paths, whose replay ends 3 m or more away)."""
+
+    def __init__(self, rows: Sequence[D.Row], table: Dict[str, Tuple[float, List[float]]], nav: D.NavDataset):
+        from laya.train import to_internal
+
+        unique = sorted({r.key: r for r in rows}.values(), key=lambda r: r.key)
+        dist = {}
+        for r in unique:
+            ep = "%s:%s" % (r.source, r.episode)
+            if ep in table and r.n_frames <= len(table[ep][1]):
+                dist[r.key] = table[ep][1][r.n_frames - 1]
+        far = {"%s:%s" % (r.source, r.episode) for r in unique
+               if r.label == STOP and r.key in dist and dist[r.key] >= GOAL_RADIUS}
+        kept = [r for r in unique if r.key in dist]
+        self.rows = [r for r in kept if "%s:%s" % (r.source, r.episode) not in far]
+        self.labels = [progress_label(dist[r.key], table["%s:%s" % (r.source, r.episode)][0]) for r in self.rows]
+        self.left_out = {"rows without a distance": len(unique) - len(kept),
+                         "rows of episodes whose stop is far from the goal": len(kept) - len(self.rows)}
+        self.nav, self.question = nav, to_internal("progress", PROGRESS_QUESTION)
+
+    def __len__(self):
+        return len(self.rows)
+
+    def encode_text(self, instruction: str):
+        from laya.common import build_sequence
+
+        cfg = self.nav.cfg
+        ids, markers = build_sequence(self.nav.tok, {"instruction": D.clean_instruction(instruction)}, self.question,
+                                      max_len=cfg.text_max_len, head_max_len=cfg.head_max_len)
+        if len(markers) != len(PROGRESS_KEYS):
+            raise ValueError("only %d option markers fit" % len(markers))
+        return ids, markers
+
+    def __getitem__(self, i):
+        r, label = self.rows[i], self.labels[i]
+        instruction, flip = r.instruction, False
+        if self.nav.mirror_prob > 0 and random.random() < self.nav.mirror_prob:
+            mirrored = D.mirror_instruction(instruction)
+            if mirrored is not None:
+                instruction, flip = mirrored, True
+        ids, markers = self.encode_text(instruction)
+        target = np.zeros(NUM_ACTIONS, dtype=np.float32)
+        target[label] = 1.0
+        return {"ids": ids, "markers": markers, **self.nav.view(r, flip), "target": target, "label": label,
+                "key": "progress:%s:%s" % (r.key, PROGRESS_KEYS[label]), "mirrored": flip, "task": "progress",
+                "kind": PROGRESS_KEYS[label]}
+
+
+def progress_metrics(labels: Sequence[int], probs: np.ndarray) -> Dict:
+    """Accuracy of the progress samples, recall per option and the confusion table ([true][predicted], options in
+    PROGRESS_KEYS order)."""
+    labels, k = np.asarray(labels), len(PROGRESS_KEYS)
+    pred = np.asarray(probs)[:, :k].argmax(-1)
+    confusion = np.zeros((k, k), dtype=np.int64)
+    np.add.at(confusion, (labels, pred), 1)
+    return {"n": int(len(labels)), "acc": float((pred == labels).mean()) if len(labels) else None,
+            "recall": {PROGRESS_KEYS[j]: float((pred[labels == j] == j).mean()) for j in range(k)
+                       if (labels == j).any()},
+            "confusion": confusion.tolist()}
