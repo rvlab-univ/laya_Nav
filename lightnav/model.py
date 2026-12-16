@@ -323,9 +323,10 @@ class LayaNative(nn.Module):
     # ----------------------------------------------------------------------------- training
 
     def new_parameters(self):
-        """The parts Laya and SigLIP2 do not bring: projection, frame and position embeddings (and tag types)."""
+        """The parts Laya and SigLIP2 do not bring: projection, frame and position embeddings (tag types, poses)."""
         extra = [self.tag_type] if self.tagging else []
-        return [*self.vis_proj.parameters(), self.frame_emb.weight, self.pos_cur, self.pos_hist, *extra]
+        poses = list(self.pose_emb.parameters()) if self.cfg.pose else []
+        return [*self.vis_proj.parameters(), self.frame_emb.weight, self.pos_cur, self.pos_hist, *extra, *poses]
 
     def set_stage(self, stage: str) -> None:
         """"align": only the new parts train, Laya and the vision encoder are frozen. "nav": everything trains."""

@@ -86,6 +86,22 @@ def test_a_pose_model_starts_where_its_checkpoint_was(tok, tmp_path):
         init_from(student(tok, 32, 2, "tiny-224", seed=4), str(tmp_path / "p1"))
 
 
+def test_training_updates_the_pose_embedding(tok):
+    """Every trainable parameter is in an optimizer group, in both stages, and one step on a batch with poses moves the
+    pose embedding's zero output layer. Until 2026-12-16 it was in no group: F_full and F_full2 never used poses."""
+    model = student(tok, 32, 2, "tiny-224", seed=5, pose=True)
+    for stage in ("align", "nav"):
+        model.set_stage(stage)
+        grouped = {id(p) for g in model.param_groups(1e-3, 1e-3, 1e-3) for p in g["params"]}
+        assert [n for n, p in model.named_parameters() if p.requires_grad and id(p) not in grouped] == []
+    batch = fake_batch(tok, model, INSTRUCTIONS, n_frames=[3, 40])
+    batch = {**batch, "frame_pose": torch.randn(batch["frame_slot"].shape[0], 4)}
+    opt = torch.optim.AdamW(model.param_groups(1e-3, 1e-3, 1e-3))
+    (-model.train()(batch).log_softmax(-1)[:, 0].mean()).backward()
+    opt.step()
+    assert model.pose_emb[2].weight.abs().max() > 0
+
+
 def test_dagger_rollouts_get_the_poses_of_the_actions_that_ran(tmp_path):
     """A DAgger row's answer is the expert's; the walk follows "run" (here the student's right 45, not left 45)."""
     import json
