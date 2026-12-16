@@ -71,12 +71,16 @@ def test_extra_sources_train_only_and_borrow_r2rs_other_instructions(tok, tmp_pa
     args = SimpleNamespace(r2r_ann=str(tmp_path / "a.json"), r2r_frames="-", rxr_ann=None, rxr_frames="-",
                            r2r_scenes=None, rxr_scenes=None, features=store, only_available=True,
                            split=str(tmp_path / "split.json"), out=str(tmp_path), val_frac=0.05, seed=0,
-                           extra=[["dagger1", str(tmp_path / "d.json")]])
+                           extra=[["dagger1", str(tmp_path / "d.json")]], dedupe=False)
     train_rows, val_rows, roots = train.load_data(args)
     assert {r.source for r in val_rows} == {"r2r"} and {r.episode for r in val_rows} == {"3"}
     extra = [r for r in train_rows if r.source == "dagger1"]
     assert len(extra) == 9 and train_rows[-9:] == extra
     assert {r.episode for r in train_rows if r.source == "r2r"} == {"1", "2"}
+    args.dedupe = True                                                 # the balance copies dropped, in every source
+    unique = train.load_data(args)[0]
+    assert len(unique) == len({r.key for r in unique}) == len({r.key for r in train_rows}) < len(train_rows)
+    args.dedupe = False
 
     base = [r for r in train_rows if r.source == "r2r"]
     assert T.OtherInstruction(T.routes_from_rows(base))(extra[0], random.Random(0)) is None

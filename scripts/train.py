@@ -34,6 +34,9 @@ def parse_args():
     p.add_argument("--rxr_ann", default=None, help="RxR annotations.json; left out when not given")
     p.add_argument("--rxr_frames", default=os.path.join(data, "RxR", "train"))
     p.add_argument("--only_available", action="store_true", help="keep only episodes whose frame folder exists")
+    p.add_argument("--dedupe", action="store_true",
+                   help="one row per sample: drop the copies that NaVILA's annotations and the DAgger rounds hold for "
+                        "balance (stop x3 in R2R and DAgger, x5 in RxR; 30 / 45 degree turns x2)")
     p.add_argument("--features", default=None,
                    help="folder of stored frame features (scripts/cache_features.py) read instead of the images: the "
                         "vision encoder is not run, so it needs --freeze_vision and --grids that divide the stored "
@@ -126,14 +129,14 @@ def available(rows, frames):
 
 
 def load_data(args):
-    """`(train rows with NaVILA's copies, unique validation rows, image roots)`. The rows of --extra sources come
-    last in the training rows."""
+    """`(train rows with NaVILA's copies unless --dedupe, unique validation rows, image roots)`. The rows of --extra
+    sources come last in the training rows."""
     sources = [("r2r", args.r2r_ann, args.r2r_frames, args.r2r_scenes)]
     if args.rxr_ann:
         sources.append(("rxr", args.rxr_ann, args.rxr_frames, args.rxr_scenes))
     rows, roots, scenes = [], {}, {}
     for name, ann, frames, scene_file in sources:
-        part = D.load_rows(ann, name)
+        part = D.load_rows(ann, name, dedupe=args.dedupe)
         if args.features:
             from lightnav.features import FeatureStore
             frames = FeatureStore(args.features, name)
@@ -161,7 +164,7 @@ def load_data(args):
         if name in roots or len(frames) != (0 if args.features else 1):
             raise SystemExit("--extra %s: a new source name, annotations.json and%s a frame folder"
                              % (name, " (with --features) not" if args.features else ""))
-        part = D.load_rows(ann, name)
+        part = D.load_rows(ann, name, dedupe=args.dedupe)
         if args.features:
             from lightnav.features import FeatureStore
             roots[name] = FeatureStore(args.features, name)
