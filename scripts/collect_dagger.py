@@ -12,8 +12,8 @@ drives the start of every rollout, where it strays most, and the expert takes ov
 
     - Until the student's answer is run for the first time the rollout is NaVILA's own episode; --beta 1 needs no
       student and must give NaVILA's annotations back (it is checked and reported).
-    - Off the expert's path the expert aims at the nearest target it has not passed, and at the goal again when the
-      student has left it.
+    - Off the expert's path the expert aims at the nearest target it has not passed (passed: the agent is no farther
+      from the next target than the target itself is), and at the goal again when the student has left it.
     - A stop the expert does not agree with is not run (the expert's answer is): the rollout would end there and the
       rest of the path would never be visited. The sample still says what the expert would do.
     - A rollout ends when stop is run, or after twice the frames of NaVILA's episode plus 30.
@@ -21,7 +21,8 @@ drives the start of every rollout, where it strays most, and the expert takes ov
 Output, in NaVILA's format so scripts/cache_features.py and scripts/train.py --extra read it:
     <out>/config.json            beta or alpha, seed, the student, the chosen episodes (a rerun continues the same set)
     <out>/episodes.jsonl         one line per finished rollout: its decisions and how it ended; from round 3 on each
-                                 decision also has "dist" (geodesic metres to the goal), "pos" (x y z) and "beta"
+                                 decision also has "dist" (geodesic metres to the goal), "pos" (x y z) and "beta";
+                                 with --what_if the decisions where the student disagreed also have "what_if"
     <out>/annotations.json       the samples, with NaVILA's copies (stop x3, 30 / 45 degree turns x2)
     <out>/frames/<episode>/frame_<i>.jpg
 
@@ -62,10 +63,23 @@ class DaggerExpert(ReferenceExpert):
     strayed = False
 
     def _aim(self):
+        """The nearest target not passed. A target counts as passed once the agent is no farther from the next one
+        than the target itself is: a student that went by a waypoint outside its 0.5 m radius is not turned around
+        to touch it (round 2's labels did that)."""
         pos = self.sim.get_agent_state().position
         first = min(self.i, len(self.targets) - 1)          # the goal is a target again once the student has left it
         dist = [self.sim.geodesic_distance(pos, t) for t in self.targets[first:]]
-        self.i = first + int(np.argmin(dist))
+        i = first + int(np.argmin(dist))
+        while i + 1 < len(self.targets) and self.sim.geodesic_distance(pos, self.targets[i + 1]) <= self._gap(i):
+            i += 1
+        self.i = i
+
+    def _gap(self, i):
+        """Geodesic metres from target i to the next one."""
+        gaps = self.__dict__.setdefault("_gaps", {})
+        if i not in gaps:
+            gaps[i] = self.sim.geodesic_distance(self.targets[i], self.targets[i + 1])
+        return gaps[i]
 
     def next_action(self):
         if self.strayed:
@@ -165,9 +179,46 @@ def schedule(beta, alpha, steps):
     return lambda t: 1.0 - alpha ** (t / max(1, steps))
 
 
-def rollout(env, obs, expert, agent, q, beta_at, rng, folder, cap):
+def turn_to_path(sim, state, goal):
+    """Degrees between the agent's heading and the shortest path from it to the goal (0: facing it), measured as
+    the expert's follower does (habitat_extensions.shortest_path_follower, geodesic_path mode)."""
+    from habitat.utils.geometry_utils import angle_between_quaternions, quaternion_from_two_vectors
+
+    points = sim.get_straight_shortest_path_points(state.position, goal)
+    if len(points) < 2:
+        return 0.0
+    way = np.asarray(points[1]) - np.asarray(points[0]) + 1e-6 * np.cross(sim.up_vector, sim.forward_vector)
+    q = quaternion_from_two_vectors(sim.forward_vector, way)
+    q.x = 0
+    return float(np.degrees(angle_between_quaternions(np.normalized(q), state.rotation)))
+
+
+def what_if(sim, goal, answer, target=None, turn=turn_to_path):
+    """Where `answer` would take the agent, tried without rendering and undone: geodesic metres to the goal after it
+    and degrees to turn from there to face the shortest path to it, the same for the expert's current `target` (the
+    waypoint it is walking to, so the expert's own answers are measured on its terms), metres moved, the position."""
+    state = sim.get_agent_state()
+    action, repeat = low_level(answer)
+    agent = sim.get_agent(0)
+    for _ in range(repeat if action else 0):
+        agent.act(action)
+    after = sim.get_agent_state()
+    out = {"dist": round(float(sim.geodesic_distance(after.position, goal)), 3),
+           "turn": round(turn(sim, after, goal), 1),
+           "moved": round(float(np.linalg.norm(np.asarray(after.position) - np.asarray(state.position))), 3),
+           "pos": [round(float(v), 3) for v in after.position]}
+    if target is not None:
+        out["dist_target"] = round(float(sim.geodesic_distance(after.position, target)), 3)
+        out["turn_target"] = round(turn(sim, after, target), 1)
+    sim.set_agent_state(state.position, state.rotation, reset_sensors=False)
+    return out
+
+
+def rollout(env, obs, expert, agent, q, beta_at, rng, folder, cap, what_if=None):
     """One rollout. Frames go to `folder` as NaVILA's dataset has them; returns (decisions, how it ended).
-    `beta_at(t)` is the probability that the expert's answer is run after t low-level steps (`schedule`)."""
+    `beta_at(t)` is the probability that the expert's answer is run after t low-level steps (`schedule`).
+    `what_if(sim, goal, answer)` (--what_if): where the student's answer differs from the expert's, both are tried
+    and undone, and the row keeps the outcomes ("what_if": {"student": ..., "expert": ...})."""
     from PIL import Image
 
     past, moves, rows, queue, stops_not_run, end = [], [], [], [], 0, "cap"
@@ -196,6 +247,11 @@ def rollout(env, obs, expert, agent, q, beta_at, rng, folder, cap):
             rows.append({"step": len(rows), "frames": len(past) + 1, "label": label, "student": student, "by": by,
                          "run": run, "strayed": strayed, "dist": round(dist, 3),
                          "pos": [round(float(v), 3) for v in pos], "beta": round(beta, 3)})
+            if what_if is not None and student is not None and student != label:
+                targets = getattr(expert, "targets", None)
+                target = targets[min(expert.i, len(targets) - 1)] if targets else None
+                rows[-1]["what_if"] = {"student": what_if(env.sim, goal, student, target),
+                                       "expert": what_if(env.sim, goal, label, target)}
             action, repeat = low_level(run)
             queue = [action] * repeat
         Image.fromarray(obs["rgb"][..., :3]).save(os.path.join(folder, "frame_%d.jpg" % len(past)),
@@ -228,6 +284,9 @@ def main():
                    help="validation split: its R2R episodes are never driven")
     p.add_argument("--scenes_dir", default=os.path.join(ROOT, "data", "scene_datasets"))
     p.add_argument("--gpu", type=int, default=0)
+    p.add_argument("--what_if", action="store_true",
+                   help="where the student's answer differs, try it and the expert's in the simulator and keep both "
+                        "outcomes (docs/plan_v2/1_dagger.md, 7)")
     args = p.parse_args()
     if (args.beta is None) == (args.alpha is None):
         p.error("give one of --beta and --alpha")
@@ -259,7 +318,7 @@ def main():
         chosen = [e for e in ids if e in args.only] if args.only else (
             sorted(random.Random(args.seed).sample(ids, args.episodes), key=ids.index)
             if args.episodes < len(ids) else ids)
-        config = {"beta": args.beta, "alpha": args.alpha, "seed": args.seed, "student": student,
+        config = {"beta": args.beta, "alpha": args.alpha, "seed": args.seed, "student": student, "what_if": args.what_if,
                   "split": os.path.basename(args.split),
                   "max_frames": "min(%d, 2 x NaVILA's frames + 30)" % MAX_FRAMES, "episodes": chosen}
         with open(config_file, "w") as f:
@@ -296,7 +355,8 @@ def main():
             rng = random.Random("%d:%s" % (args.seed, eid))
             beta_at = schedule(args.beta, args.alpha, ref["rows"][-1][0] - 1)
             rows, frames, end, stops_not_run = rollout(env, obs, DaggerExpert(env.sim, ep), agent, ref["q"],
-                                                       beta_at, rng, folder, cap)
+                                                       beta_at, rng, folder, cap,
+                                                       what_if if args.what_if and agent is not None else None)
             goal = ep.goals[0].position
             rec = {"episode_id": eid, "scene": os.path.basename(ep.scene_id).split(".")[0], "q": ref["q"],
                    "rows": rows, "frames": frames, "end": end, "stops_not_run": stops_not_run,

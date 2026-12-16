@@ -110,7 +110,20 @@ def _world(labels, answers, sent=None):
         p = np.zeros(3)
 
         def get_agent_state(self):
-            return SimpleNamespace(position=self.p.copy())
+            return SimpleNamespace(position=self.p.copy(), rotation=None)
+
+        def set_agent_state(self, position, rotation, reset_sensors=True):
+            self.p = np.asarray(position, dtype=float).copy()
+
+        def get_agent(self, k):
+            sim = self
+
+            class Agent:
+                def act(self, a):
+                    if a == 1:
+                        sim.p = sim.p + np.array([0.25, 0.0, 0.0])
+                    return False
+            return Agent()
 
         def geodesic_distance(self, a, b):
             return float(np.linalg.norm(np.asarray(a) - np.asarray(b)))
@@ -125,7 +138,8 @@ def _world(labels, answers, sent=None):
             return {"rgb": np.zeros((4, 4, 3), np.uint8)}
 
     class Expert:
-        strayed = False
+        strayed, i = False, 0
+        targets = [np.array([5.0, 0.0, 0.0])]
 
         def __init__(self):
             self.labels = iter([KEYS.index(k) for k in labels])
@@ -178,3 +192,56 @@ def test_the_adaptive_beta_lets_the_student_start_and_the_expert_take_over(tmp_p
     assert [d["by"] for d in rows] == ["student", "student", "expert", "expert"]
     assert [d["beta"] for d in rows] == [0.0, 0.0, 1.0, 1.0] and end == "stop"
     assert [d["run"] for d in rows] == [KEYS.index(k) for k in ("right 45", "forward 75", "left 30", "stop")]
+
+
+def test_off_the_path_the_expert_does_not_turn_back_to_a_waypoint_it_went_by():
+    """Targets every 2 m along x. A student 0.8 m beside the second one, already 0.6 m past it, missed its 0.5 m radius:
+    the expert aims at the third (turning back to touch the second would be a detour). Before the second it keeps it."""
+    c = _collector()
+
+    class Sim:
+        p = np.zeros(3)
+
+        def get_agent_state(self):
+            return SimpleNamespace(position=self.p)
+
+        def geodesic_distance(self, a, b):
+            return float(np.linalg.norm(np.asarray(a) - np.asarray(b)))
+
+    expert = c.DaggerExpert.__new__(c.DaggerExpert)
+    expert.sim, expert.i, expert.strayed = Sim(), 1, True
+    expert.targets = [np.array([2.0 * k, 0.0, 0.0]) for k in range(4)]
+    expert.sim.p = np.array([4.6, 0.0, 0.8])
+    expert._aim()
+    assert expert.i == 3                                        # went by target 2 as well: 0.6 m past, 0.8 m off
+    expert.i, expert.sim.p = 1, np.array([2.6, 0.0, 0.8])
+    expert._aim()
+    assert expert.i == 2
+    expert.i, expert.sim.p = 1, np.array([1.0, 0.0, 0.8])
+    expert._aim()
+    assert expert.i == 1
+
+
+def test_what_if_tries_the_disagreeing_answers_and_changes_nothing(tmp_path):
+    """--what_if: where the student's answer differs from the expert's, both are tried in the simulator and undone.
+    The rollout runs and ends as without it."""
+    import functools
+
+    c = _collector()
+    labels, answers = ["left 45", "forward 75", "forward 50", "stop"], ["left 45", "forward 25", "stop", "stop"]
+    obs = {"rgb": np.zeros((4, 4, 3), np.uint8)}
+    plain_env, expert, agent = _world(labels, answers)
+    plain = c.rollout(plain_env, obs, expert, agent, "q", c.schedule(0.0, None, 1), random.Random(0), str(tmp_path), 100)
+    env, expert, agent = _world(labels, answers)
+    probe = functools.partial(c.what_if, turn=lambda sim, state, goal: 0.0)
+    rows, frames, end, stops = c.rollout(env, obs, expert, agent, "q", c.schedule(0.0, None, 1), random.Random(0),
+                                         str(tmp_path), 100, what_if=probe)
+    assert [{k: v for k, v in d.items() if k != "what_if"} for d in rows] == plain[0] and (frames, end) == plain[1:3]
+    assert np.allclose(env.sim.p, plain_env.sim.p)
+    assert ["what_if" in d for d in rows] == [False, True, True, False]
+    tried = rows[1]["what_if"]                                  # at 0.0 m: student forward 25, expert forward 75
+    assert tried["student"]["dist"] == 4.75 and tried["expert"]["dist"] == 4.25
+    assert tried["student"]["moved"] == 0.25 and tried["expert"]["moved"] == 0.75
+    assert tried["student"]["dist_target"] == 4.75                # the expert's target here is the goal
+    stop = rows[2]["what_if"]                                   # at 0.25 m: a stop stays where it is
+    assert stop["student"]["dist"] == 4.75 and stop["student"]["moved"] == 0.0 and stop["expert"]["dist"] == 4.25

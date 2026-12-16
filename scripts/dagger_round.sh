@@ -8,6 +8,8 @@
 # rollouts are kept. About 5 s per rollout: 7 hours for the default 5,000, and about 1 MB of features each.
 # The frames stay in data/dagger/round<n>/frames (about 10 GB a round), so another encoder can store its features
 # later without driving again; DELETE_FRAMES=1 removes each rollout's frames once its features are stored (round 1 did).
+# WHAT_IF=1 also tries the student's disagreeing answers and the expert's in the simulator and keeps both outcomes
+# (collect_dagger.py --what_if, docs/plan_v2/1_dagger.md 7); round 3 on.
 # Output: data/dagger/round<n>/annotations.json and data/features/siglip2_g2/dagger<n>/, for
 #   scripts/train.py --features data/features/siglip2_g2 --extra dagger<n> data/dagger/round<n>/annotations.json
 # The features are SigLIP2 B/16 224 px at a 2 x 2 grid (run D's); for the 256 px students of design_C_review.md 5.5:
@@ -43,7 +45,8 @@ done
 echo "round $ROUND: student $CKPT, $DRIVER, $EPISODES rollouts"
 while true; do
     env_vlnce/bin/python scripts/collect_dagger.py --out "$OUT" --url "http://127.0.0.1:$PORT" "${RULE[@]}" \
-        --episodes "$EPISODES" --seed "$ROUND" --limit "$CHUNK" 2>&1 | grep --line-buffered -E "rollouts|so far|Error|Traceback"
+        --episodes "$EPISODES" --seed "$ROUND" --limit "$CHUNK" ${WHAT_IF:+--what_if} 2>&1 \
+        | grep --line-buffered -E "rollouts|so far|Error|Traceback"
     code=${PIPESTATUS[0]}
     env/bin/python scripts/cache_features.py --source "dagger$ROUND" --ann "$OUT/annotations.json" \
         --frames "$OUT/frames" --out "$FEATURES" --vision_encoder "$VISION" --grid "$GRID" \
