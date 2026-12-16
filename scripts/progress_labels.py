@@ -6,16 +6,22 @@ and rounds 1 and 2.
     env_vlnce/bin/python scripts/progress_labels.py --source r2r
     env_vlnce/bin/python scripts/progress_labels.py --source dagger2 --rollouts data/dagger/round2/episodes.jsonl
 
-Output: data/progress/<source>.json, {episode: {"start": metres, "dist": [metres at frame 0, 1, ...]}}, up to the
-last decision's frame. A rerun continues. Checks: an R2R episode must end within 3 m of the goal, and a DAgger rollout
-that ended by stop must end at its recorded final_distance.
+Output: data/progress/<source>.json, {episode: {"start": metres, "dist": [metres at frame 0, 1, ...],
+"path": [...], "along": [...]}}, up to the last decision's frame. "path" is the straight-line metres to the nearest
+point of the reference path (R2R's train_gt locations; more than 3 m is off the route, as in failure_types.py) and
+"along" that point's share of the path length. A rerun continues and fills episodes stored without "path". Checks: an
+R2R episode must end within 3 m of the goal, and a DAgger rollout that ended by stop must end at its recorded
+final_distance.
 """
 import argparse
+import gzip
 import json
 import os
 import sys
 import time
 from types import SimpleNamespace
+
+import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -40,11 +46,27 @@ def episodes(args):
     return out
 
 
+class Route:
+    """The reference path of an episode: `near(pos)` is (metres to its nearest point, that point's share of the path)."""
+
+    def __init__(self, locations):
+        self.points = np.asarray(locations, dtype=np.float64)
+        steps = np.linalg.norm(np.diff(self.points, axis=0), axis=1)
+        cum = np.concatenate([[0.0], np.cumsum(steps)])
+        self.share = cum / (cum[-1] or 1.0)
+
+    def near(self, pos):
+        d = np.linalg.norm(self.points - np.asarray(pos, dtype=np.float64), axis=1)
+        i = int(np.argmin(d))
+        return round(float(d[i]), 2), round(float(self.share[i]), 3)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--source", required=True, help="r2r, dagger1, dagger2, ...")
     p.add_argument("--rollouts", default=None, help="a DAgger round's episodes.jsonl; R2R when not given")
     p.add_argument("--ann", default=os.path.join(ROOT, "data", "NaVILA-Dataset", "R2R", "annotations.json"))
+    p.add_argument("--gt", default=os.path.join(ROOT, "data", "vlnce", "r2r", "train_gt.json.gz"))
     p.add_argument("--out", default=os.path.join(ROOT, "data", "progress"))
     p.add_argument("--scenes_dir", default=os.path.join(ROOT, "data", "scene_datasets"))
     p.add_argument("--gpu", type=int, default=0)
@@ -56,12 +78,15 @@ def main():
     done = json.load(open(path)) if os.path.exists(path) else {}
     want = episodes(args)
     train = set(E.episode_ids(E.SPLITS["r2r"], "train"))
-    todo = [e for e in want if e in train and e not in done]
+    todo = [e for e in want if e in train and "path" not in done.get(e, {})]
     todo = todo[:args.limit] if args.limit else todo
     print("%s: %d episodes, %d done, %d to go" % (args.source, len(want), len(done), len(todo)), flush=True)
     if not todo:
         return
 
+    with gzip.open(args.gt) as f:
+        wanted = set(todo)
+        routes = {str(k): Route(v["locations"]) for k, v in json.load(f).items() if str(k) in wanted}
     os.chdir(E.NAVILA_EVAL)
     sys.path.insert(0, E.NAVILA_EVAL)
     import habitat
@@ -80,14 +105,20 @@ def main():
         eid, goal = str(ep.episode_id), ep.goals[0].position
         actions, final = want[eid]
 
-        def dist():
-            return round(float(env.sim.geodesic_distance(env.sim.get_agent_state().position, goal)), 3)
+        d, off, along = [], [], []
 
-        d = [dist()]
+        def record():
+            pos = env.sim.get_agent_state().position
+            d.append(round(float(env.sim.geodesic_distance(pos, goal)), 3))
+            m, share = routes[eid].near(pos)
+            off.append(m)
+            along.append(share)
+
+        record()
         for a in actions:
             env.step(a)
-            d.append(dist())
-        done[eid] = {"start": d[0], "dist": d}
+            record()
+        done[eid] = {"start": d[0], "dist": d, "path": off, "along": along}
         if (final is None and args.rollouts is None and d[-1] >= 3.0) or (final is not None and abs(d[-1] - final) > 0.01):
             bad.append((eid, d[-1], final))
         if (k + 1) % 500 == 0 or k + 1 == len(env.episodes):
