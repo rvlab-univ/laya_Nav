@@ -1,10 +1,14 @@
 """DAgger data on this PC (design_C_review.md, step 2; Python 3.8, env_vlnce): the student drives, the expert labels.
 
 A rollout is an R2R training episode outside the validation split. At every decision the student
-(lightnav/server.py at --url) answers from the frames so far, and NaVILA's expert (scripts/collect_vlnce.py) gives
+(lightnav/server.py at --url) answers from the frames so far and their poses (dead reckoning of the actions that ran,
+as scripts/eval_vlnce.py sends them and lightnav.data.rollout_poses rebuilds them for training), and NaVILA's expert (scripts/collect_vlnce.py) gives
 the answer NaVILA's data would hold for that state: its next action and how often it would repeat it (at most 3).
-With probability --beta the expert's answer is run, otherwise the student's (Ross et al. 2011; VLN-CE uses
-beta = 0.75^n in round n). The sample is the state with the expert's answer, whoever drove.
+With probability beta the expert's answer is run, otherwise the student's (Ross et al. 2011). The sample is the
+state with the expert's answer, whoever drove. beta is either fixed (--beta; VLN-CE uses 0.75^n in round n) or
+adaptive (--alpha): beta = 1 - alpha^(t / T) after t low-level steps, T being the steps of NaVILA's episode
+(Efficient-VLN, arXiv 2512.10310: 60.8 SR against 59.5 for the best fixed beta, with shorter rollouts). The student
+drives the start of every rollout, where it strays most, and the expert takes over the more the rollout runs on.
 
     - Until the student's answer is run for the first time the rollout is NaVILA's own episode; --beta 1 needs no
       student and must give NaVILA's annotations back (it is checked and reported).
@@ -15,14 +19,15 @@ beta = 0.75^n in round n). The sample is the state with the expert's answer, who
     - A rollout ends when stop is run, or after twice the frames of NaVILA's episode plus 30.
 
 Output, in NaVILA's format so scripts/cache_features.py and scripts/train.py --extra read it:
-    <out>/config.json            beta, seed, the student, the chosen episodes (a rerun continues the same set)
-    <out>/episodes.jsonl         one line per finished rollout: its decisions and how it ended
+    <out>/config.json            beta or alpha, seed, the student, the chosen episodes (a rerun continues the same set)
+    <out>/episodes.jsonl         one line per finished rollout: its decisions and how it ended; from round 3 on each
+                                 decision also has "dist" (geodesic metres to the goal), "pos" (x y z) and "beta"
     <out>/annotations.json       the samples, with NaVILA's copies (stop x3, 30 / 45 degree turns x2)
     <out>/frames/<episode>/frame_<i>.jpg
 
     HF_HOME=assets/hf_cache env/bin/python -m lightnav.server --ckpt runs/D/last --port 8766 &
     env_vlnce/bin/python scripts/collect_dagger.py --out data/dagger/round1 --url http://127.0.0.1:8766 \\
-        --beta 0.75 --episodes 5000 --seed 1 --limit 500
+        --beta 0.75 --episodes 5000 --seed 1 --limit 500          # or --alpha 0.5 for the adaptive beta
     # exit code 3: nothing left to do. scripts/dagger_round.sh runs a whole round.
 """
 import argparse
@@ -44,6 +49,7 @@ sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import eval_vlnce as E                                                          # noqa: E402
 from collect_vlnce import JPEG_QUALITY, ReferenceExpert                         # noqa: E402
 from lightnav.data import frame_slots                                           # noqa: E402
+from lightnav.pose import dead_reckoning                                        # noqa: E402
 from lightnav.questions import ANSWERS, KEYS, STOP, answer_index, from_low_level, kind, low_level   # noqa: E402
 
 MAX_FRAMES = 500         # VLN-CE ends an episode after 500 steps
@@ -151,21 +157,36 @@ def summary(records):
     }
 
 
-def rollout(env, obs, expert, agent, q, beta, rng, folder, cap):
-    """One rollout. Frames go to `folder` as NaVILA's dataset has them; returns (decisions, how it ended)."""
+def schedule(beta, alpha, steps):
+    """The probability that the expert's answer is run, as a function of the low-level steps taken so far: `beta`
+    throughout, or with `alpha` 1 - alpha^(t / steps), where `steps` is the length of NaVILA's episode."""
+    if alpha is None:
+        return lambda t: beta
+    return lambda t: 1.0 - alpha ** (t / max(1, steps))
+
+
+def rollout(env, obs, expert, agent, q, beta_at, rng, folder, cap):
+    """One rollout. Frames go to `folder` as NaVILA's dataset has them; returns (decisions, how it ended).
+    `beta_at(t)` is the probability that the expert's answer is run after t low-level steps (`schedule`)."""
     from PIL import Image
 
-    past, rows, queue, stops_not_run, end = [], [], [], 0, "cap"
+    past, moves, rows, queue, stops_not_run, end = [], [], [], [], 0, "cap"
+    goal = env.current_episode.goals[0].position
     while True:
         if not queue:
             strayed = expert.strayed
+            pos = env.sim.get_agent_state().position
+            dist = float(env.sim.geodesic_distance(pos, goal))
             label = expert.label()
             student = None
             if agent is not None:
                 frames = past + [obs["rgb"]]
-                real = [(s, frames[f]) for s, f in enumerate(frame_slots(len(frames))) if f >= 0]
-                answer, _, _ = agent(q, [f for _, f in real], [s for s, _ in real], "")
+                real = [(s, f) for s, f in enumerate(frame_slots(len(frames))) if f >= 0]
+                walk = dead_reckoning(moves)
+                answer, _, _ = agent(q, [frames[f] for _, f in real], [s for s, _ in real], "",
+                                     walk[[f for _, f in real]])
                 student = ANSWERS.index(answer)
+            beta = 1.0 if agent is None else beta_at(len(moves))
             by = "expert" if agent is None or rng.random() < beta else "student"
             run = label if by == "expert" else student
             if run == STOP and label != STOP:
@@ -173,7 +194,8 @@ def rollout(env, obs, expert, agent, q, beta, rng, folder, cap):
             if run != label:
                 expert.strayed = True
             rows.append({"step": len(rows), "frames": len(past) + 1, "label": label, "student": student, "by": by,
-                         "run": run, "strayed": strayed})
+                         "run": run, "strayed": strayed, "dist": round(dist, 3),
+                         "pos": [round(float(v), 3) for v in pos], "beta": round(beta, 3)})
             action, repeat = low_level(run)
             queue = [action] * repeat
         Image.fromarray(obs["rgb"][..., :3]).save(os.path.join(folder, "frame_%d.jpg" % len(past)),
@@ -186,6 +208,7 @@ def rollout(env, obs, expert, agent, q, beta, rng, folder, cap):
         if len(past) >= cap or env.episode_over:
             break
         obs = env.step(action)
+        moves.append(int(action))
     return rows, len(past), end, stops_not_run
 
 
@@ -193,7 +216,9 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--out", required=True)
     p.add_argument("--url", default="http://127.0.0.1:8766", help="the student (not asked with --beta 1)")
-    p.add_argument("--beta", type=float, required=True, help="probability that the expert's answer is run")
+    p.add_argument("--beta", type=float, default=None, help="fixed probability that the expert's answer is run")
+    p.add_argument("--alpha", type=float, default=None,
+                   help="adaptive instead: beta = 1 - alpha^(t / T) after t of the T steps of NaVILA's episode")
     p.add_argument("--episodes", type=int, default=5000, help="rollouts of the round (a random set of episodes)")
     p.add_argument("--seed", type=int, default=1, help="seed of the set and of who drives; use the round number")
     p.add_argument("--limit", type=int, default=None, help="rollouts in this run")
@@ -204,6 +229,12 @@ def main():
     p.add_argument("--scenes_dir", default=os.path.join(ROOT, "data", "scene_datasets"))
     p.add_argument("--gpu", type=int, default=0)
     args = p.parse_args()
+    if (args.beta is None) == (args.alpha is None):
+        p.error("give one of --beta and --alpha")
+    if args.alpha is not None and not 0 < args.alpha < 1:
+        p.error("--alpha must lie between 0 and 1")
+    expert_only = args.alpha is None and args.beta >= 1
+    driver = "beta %.3f" % args.beta if args.alpha is None else "adaptive beta, alpha %.2f" % args.alpha
 
     out = args.out if os.path.isabs(args.out) else os.path.join(ROOT, args.out)
     os.makedirs(os.path.join(out, "frames"), exist_ok=True)
@@ -213,27 +244,30 @@ def main():
     ids = [e for e in E.episode_ids(E.SPLITS["r2r"], "train") if e in navila and e not in held]
 
     student = None
-    if args.beta < 1:
+    if not expert_only:
         with urllib.request.urlopen(args.url.rstrip("/") + "/health", timeout=600) as r:
             student = json.loads(r.read().decode())
     config_file = os.path.join(out, "config.json")
     if os.path.exists(config_file):
         with open(config_file) as f:
             config = json.load(f)
-        if config["beta"] != args.beta or (student or {}).get("ckpt") != (config["student"] or {}).get("ckpt"):
-            sys.exit("%s was started with beta %s and student %s" % (out, config["beta"], config["student"]))
+        if (config["beta"], config.get("alpha")) != (args.beta, args.alpha) or \
+                (student or {}).get("ckpt") != (config["student"] or {}).get("ckpt"):
+            sys.exit("%s was started with beta %s, alpha %s and student %s" % (
+                out, config["beta"], config.get("alpha"), config["student"]))
     else:
         chosen = [e for e in ids if e in args.only] if args.only else (
             sorted(random.Random(args.seed).sample(ids, args.episodes), key=ids.index)
             if args.episodes < len(ids) else ids)
-        config = {"beta": args.beta, "seed": args.seed, "student": student, "split": os.path.basename(args.split),
+        config = {"beta": args.beta, "alpha": args.alpha, "seed": args.seed, "student": student,
+                  "split": os.path.basename(args.split),
                   "max_frames": "min(%d, 2 x NaVILA's frames + 30)" % MAX_FRAMES, "episodes": chosen}
         with open(config_file, "w") as f:
             json.dump(config, f)
     done = {rec["episode_id"] for rec in read_records(out)}
     todo = [e for e in config["episodes"] if e not in done]
-    print("beta %.3f, student %s: %d rollouts, %d done, %d to go%s" % (
-        args.beta, (student or {}).get("ckpt"), len(config["episodes"]), len(done), len(todo),
+    print("%s, student %s: %d rollouts, %d done, %d to go%s" % (
+        driver, (student or {}).get("ckpt"), len(config["episodes"]), len(done), len(todo),
         ", %d in this run" % min(len(todo), args.limit) if args.limit else ""), flush=True)
     if not todo:
         write_annotations(out)
@@ -245,7 +279,7 @@ def main():
     import habitat
     import habitat_extensions  # noqa: F401
 
-    agent = E.HttpAgent(args.url) if args.beta < 1 else None
+    agent = None if expert_only else E.HttpAgent(args.url)
     eargs = SimpleNamespace(scenes_dir=args.scenes_dir, gpu=args.gpu, turn_angle=None)
     env = habitat.Env(config=E.make_config(eargs, E.SPLITS["r2r"], todo, "train").TASK_CONFIG)
     started, new, same = time.time(), [], 0
@@ -260,8 +294,9 @@ def main():
             ref = navila[eid]
             cap = min(MAX_FRAMES, 2 * ref["rows"][-1][0] + 30)
             rng = random.Random("%d:%s" % (args.seed, eid))
+            beta_at = schedule(args.beta, args.alpha, ref["rows"][-1][0] - 1)
             rows, frames, end, stops_not_run = rollout(env, obs, DaggerExpert(env.sim, ep), agent, ref["q"],
-                                                       args.beta, rng, folder, cap)
+                                                       beta_at, rng, folder, cap)
             goal = ep.goals[0].position
             rec = {"episode_id": eid, "scene": os.path.basename(ep.scene_id).split(".")[0], "q": ref["q"],
                    "rows": rows, "frames": frames, "end": end, "stops_not_run": stops_not_run,
@@ -280,7 +315,7 @@ def main():
                           s["ended_by_stop"], s["ended_within_3m"]), flush=True)
     env.close()
     records, rows = write_annotations(out)
-    if args.beta >= 1:
+    if expert_only:
         print("beta 1: %d of %d rollouts are NaVILA's annotations decision for decision" % (same, len(new)), flush=True)
     s = summary(records)
     with open(os.path.join(out, "summary.json"), "w") as f:

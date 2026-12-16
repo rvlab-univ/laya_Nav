@@ -100,3 +100,81 @@ def test_extra_sources_train_only_and_borrow_r2rs_other_instructions(tok, tmp_pa
         raise AssertionError("an extra source named like a base source must be refused")
     except SystemExit:
         pass
+
+
+def _world(labels, answers, sent=None):
+    """A straight corridor to a goal 5 m ahead: an Env whose forward step moves 0.25 m, an expert with fixed labels and
+    a student with fixed answers (the poses it is sent go to `sent`)."""
+
+    class Sim:
+        p = np.zeros(3)
+
+        def get_agent_state(self):
+            return SimpleNamespace(position=self.p.copy())
+
+        def geodesic_distance(self, a, b):
+            return float(np.linalg.norm(np.asarray(a) - np.asarray(b)))
+
+    class Env:
+        sim, episode_over = Sim(), False
+        current_episode = SimpleNamespace(goals=[SimpleNamespace(position=np.array([5.0, 0.0, 0.0]))])
+
+        def step(self, a):
+            if a == 1:
+                self.sim.p = self.sim.p + np.array([0.25, 0.0, 0.0])
+            return {"rgb": np.zeros((4, 4, 3), np.uint8)}
+
+    class Expert:
+        strayed = False
+
+        def __init__(self):
+            self.labels = iter([KEYS.index(k) for k in labels])
+
+        def label(self):
+            return next(self.labels)
+
+    said = iter(answers)
+
+    def agent(q, frames, slots, episode_id, poses=None):
+        if sent is not None:
+            sent.append(np.asarray(poses))
+        return ANSWERS[KEYS.index(next(said))], [], 0.0
+
+    return Env(), Expert(), agent
+
+
+def test_the_student_gets_the_poses_training_rebuilds_and_rows_carry_the_distance(tmp_path):
+    """The poses a driving student is sent are the ones lightnav.data.rollout_poses gives its rows in training."""
+    from lightnav.data import frame_slots, rollout_poses
+
+    c = _collector()
+    sent = []
+    env, expert, agent = _world(["left 45", "forward 75", "stop"], ["right 45", "forward 75", "stop"], sent)
+    rows, frames, end, _ = c.rollout(env, {"rgb": np.zeros((4, 4, 3), np.uint8)}, expert, agent, "q",
+                                     c.schedule(0.0, None, 1), random.Random(0), str(tmp_path), 100)
+    assert end == "stop" and frames == 7 and [d["run"] for d in rows] == [KEYS.index(k) for k in
+                                                                         ("right 45", "forward 75", "stop")]
+    assert [d["dist"] for d in rows] == [5.0, 5.0, 4.25] and rows[2]["pos"] == [0.75, 0.0, 0.0]
+    path = tmp_path / "episodes.jsonl"
+    path.write_text(json.dumps({"episode_id": "e", "rows": rows}) + "\n")
+    walk = rollout_poses(str(path), "dagger3")["dagger3:e"]
+    for d, got in zip(rows, sent):
+        assert np.allclose(got, walk[[f for f in frame_slots(d["frames"]) if f >= 0]])
+    assert not np.allclose(sent[2][-1], 0)                     # the right turn and the walk reached the student
+
+
+def test_the_adaptive_beta_lets_the_student_start_and_the_expert_take_over(tmp_path):
+    """--alpha: beta = 1 - alpha^(t / T) after t low-level steps, so the first decision is always the student's and
+    the expert's share grows with the steps; --beta keeps one probability throughout."""
+    c = _collector()
+    beta_at = c.schedule(None, 0.5, 4)
+    assert [beta_at(t) for t in (0, 4, 8)] == [0.0, 0.5, 0.75]
+    assert c.schedule(0.4, None, 4)(100) == 0.4
+
+    # the expert runs from step 6 on: the student's right 45 and forward 75 (3 steps each), then the expert's left 30, stop
+    env, expert, agent = _world(["left 45", "forward 75", "left 30", "stop"], ["right 45", "forward 75", "stop", "stop"])
+    rows, frames, end, _ = c.rollout(env, {"rgb": np.zeros((4, 4, 3), np.uint8)}, expert, agent, "q",
+                                     lambda t: 1.0 if t >= 6 else 0.0, random.Random(0), str(tmp_path), 100)
+    assert [d["by"] for d in rows] == ["student", "student", "expert", "expert"]
+    assert [d["beta"] for d in rows] == [0.0, 0.0, 1.0, 1.0] and end == "stop"
+    assert [d["run"] for d in rows] == [KEYS.index(k) for k in ("right 45", "forward 75", "left 30", "stop")]

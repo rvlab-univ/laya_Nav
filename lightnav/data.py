@@ -157,22 +157,29 @@ def rollout_poses(episodes_jsonl: str, source: str) -> Dict[str, np.ndarray]:
     are the student's or the expert's ("run" of each decision in scripts/collect_dagger.py's episodes.jsonl; the
     frames between two decisions are the run answer's low-level steps)."""
     from .pose import dead_reckoning
-    from .questions import low_level
 
     out = {}
     with open(episodes_jsonl) as f:
         for line in f:
             e = json.loads(line)
-            rows, actions = e["rows"], []
-            for a, b in zip(rows, rows[1:]):
-                action, repeat = low_level(a["run"])
-                if b["frames"] - a["frames"] != repeat:
-                    raise ValueError("%s %s step %d: %d frames to the next decision, %r runs %d steps"
-                                     % (episodes_jsonl, e["episode_id"], a["step"], b["frames"] - a["frames"],
-                                        a["run"], repeat))
-                actions += [action] * repeat
+            actions = rollout_actions(e["rows"], "%s %s" % (episodes_jsonl, e["episode_id"]))
             out["%s:%s" % (source, e["episode_id"])] = dead_reckoning(actions)
     return out
+
+
+def rollout_actions(rows: Sequence[Dict], where: str = "") -> List[int]:
+    """The low-level actions a DAgger rollout ran up to its last decision (`rows` of scripts/collect_dagger.py's
+    episodes.jsonl): the last decision's frame i is where the first i of them lead."""
+    from .questions import low_level
+
+    actions: List[int] = []
+    for a, b in zip(rows, rows[1:]):
+        action, repeat = low_level(a["run"])
+        if b["frames"] - a["frames"] != repeat:
+            raise ValueError("%s step %d: %d frames to the next decision, %r runs %d steps"
+                             % (where, a["step"], b["frames"] - a["frames"], a["run"], repeat))
+        actions += [action] * repeat
+    return actions
 
 
 # ---------------------------------------------------------------------------- validation split
