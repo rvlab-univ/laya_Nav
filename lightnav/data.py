@@ -383,16 +383,20 @@ class NavDataset(Dataset):
     def __init__(self, rows: Sequence[Row], image_roots: Dict[str, str], tok, cfg, augment: bool = False,
                  mirror_prob: float = 0.0, teacher: Optional[TeacherStore] = None, alpha: float = 0.5,
                  negative: Optional[Callable[[Row, random.Random], Optional[str]]] = None,
-                 negative_prob: float = 0.0, poses: Optional[Dict[str, np.ndarray]] = None):
+                 negative_prob: float = 0.0, poses: Optional[Dict[str, np.ndarray]] = None,
+                 signals: Optional[Dict[str, Tuple[float, int, float]]] = None):
         """`negative(row, rng)`, when given, returns another path's instruction; with probability `negative_prob`
         a sample also carries it ("neg_ids", "neg_markers") for the instruction contrast loss of scripts/train.py.
         `poses` (`episode_poses`), when given, makes each sample carry its frames' poses relative to the current
-        one ("poses" [k, lightnav.pose.FEATURES])."""
+        one ("poses" [k, lightnav.pose.FEATURES]). `signals` (lightnav.tasks.dagger_signals) gives rows a loss
+        weight ("weight"), an answer the margin loss pushes below the label ("avoid", -1 for none) and the weight of
+        that margin ("margin")."""
         from laya.train import to_internal
 
         self.rows, self.image_roots, self.tok, self.cfg = list(rows), image_roots, tok, cfg
         self.mirror_prob, self.teacher, self.alpha = mirror_prob, teacher, alpha
         self.negative, self.negative_prob, self.poses = negative, negative_prob, poses
+        self.signals = signals or {}
         self.transform = make_image_transform(cfg.image_size, cfg.image_mean, cfg.image_std, augment)
         self.question = to_internal("action", QUESTION)
 
@@ -433,6 +437,10 @@ class NavDataset(Dataset):
         out = {"ids": ids, "markers": markers, **self.view(r, flip),
                "target": target_distribution(label, teacher, self.alpha), "label": label, "key": r.key,
                "mirrored": flip}
+        if r.key in self.signals:
+            weight, avoid, margin = self.signals[r.key]
+            out["weight"], out["margin"] = weight, margin
+            out["avoid"] = MIRROR[avoid] if flip and avoid >= 0 else avoid
         if self.negative is not None and self.negative_prob > 0 and random.random() < self.negative_prob:
             rng = random.Random(random.getrandbits(64))
             neg = self.negative(r, rng)
@@ -517,4 +525,7 @@ def collate(batch: Sequence[Dict], pad_id: int) -> Dict:
         out["label"] = torch.tensor([b["label"] for b in batch], dtype=torch.long)
         out["keys"] = [b["key"] for b in batch]
         out["task"] = [b.get("task", "nav") for b in batch]
+        out["weight"] = torch.tensor([b.get("weight", 1.0) for b in batch], dtype=torch.float32)
+        out["avoid"] = torch.tensor([b.get("avoid", -1) for b in batch], dtype=torch.long)
+        out["margin"] = torch.tensor([b.get("margin", 0.0) for b in batch], dtype=torch.float32)
     return out

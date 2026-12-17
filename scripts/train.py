@@ -23,6 +23,7 @@ sys.path.insert(0, ROOT)
 from lightnav import data as D                                   # noqa: E402
 from lightnav import tasks as T                                  # noqa: E402
 from lightnav.metrics import summarize                           # noqa: E402
+from lightnav.questions import STOP                             # noqa: E402
 from lightnav.model import LayaNativeConfig, build, checkpoint_config, init_from, save   # noqa: E402
 
 
@@ -97,6 +98,25 @@ def parse_args():
     p.add_argument("--contrast_margin", type=float, default=0.5)
     p.add_argument("--contrast_prob", type=float, default=0.5,
                    help="share of navigation samples that also run with another path's instruction")
+    p.add_argument("--stop_weight", type=float, default=1.0, help="loss weight of the rows whose label is stop")
+    p.add_argument("--false_stop_weight", type=float, default=1.0,
+                   help="loss weight of the DAgger rows where the student stopped more than 3 m from the goal and the "
+                        "expert moved on (lightnav.tasks.disagreements; distances of rounds 1-2 from --progress or "
+                        "--distances)")
+    p.add_argument("--stop_margin", type=float, default=0.0,
+                   help="weight of a margin loss on the DAgger rows where the student got stopping wrong (overshoot: "
+                        "the expert stops; false stop: see above): the label must beat the student's answer by "
+                        "--margin_nats; 0 = off")
+    p.add_argument("--turn_margin", type=float, default=0.0,
+                   help="weight of the same margin loss on the DAgger rows where the student's answer would leave the "
+                        "agent facing the expert's waypoint at least --turn_degrees worse than the expert's answer "
+                        "(going straight where the expert turns, or turning the wrong way; needs a round collected "
+                        "with --what_if); 0 = off")
+    p.add_argument("--turn_degrees", type=float, default=30.0)
+    p.add_argument("--margin_nats", type=float, default=1.0)
+    p.add_argument("--distances", default=None,
+                   help="folder of scripts/progress_labels.py's <source>.json for the false stops without asking the "
+                        "progress question (default: --progress)")
     p.add_argument("--loss", choices=("rlcd", "soft-ce"), default="rlcd")
     p.add_argument("--epochs", type=float, default=2.0)
     p.add_argument("--max_steps", type=int, default=None, help="optimizer steps; overrides --epochs")
@@ -222,6 +242,42 @@ def shuffled_text(rows):
     rows = list(rows)
     k = len(rows) // 2
     return [r._replace(instruction=rows[(i + k) % len(rows)].instruction) for i, r in enumerate(rows)]
+
+
+def weighted_loss(logits, target, mask, qtype, weight, sigma=None):
+    """laya.train's rlcd_loss (or soft_ce_loss when `sigma` is None) with a weight per row; all weights 1 give the
+    same value."""
+    from laya.train import _MASKED, proper_reward
+
+    logp = torch.log_softmax(logits.masked_fill(~mask, _MASKED), -1)
+    per_row = -(target * logp * mask).sum(-1)
+    if sigma is not None:
+        fmask, samples = mask.float(), 4
+        k = mask.sum(-1, keepdim=True).float()
+        eps = torch.randn((samples,) + logits.shape, device=logits.device) * sigma * fmask
+        eps = (eps - eps.sum(-1, keepdim=True) / k) * fmask
+        z = logits.detach().unsqueeze(0) + eps
+        q = torch.softmax(z.masked_fill(~mask, _MASKED), -1)
+        with torch.no_grad():
+            r = proper_reward(q, target.unsqueeze(0), qtype, fmask, w_sph=0.75, w_rps=1.0)
+            adv = r - r.mean(0, keepdim=True)
+            adv = adv / (adv.std() + 1e-6)
+        logq = -(((z - logits.unsqueeze(0)) ** 2) * fmask).sum(-1) / (2 * sigma ** 2)
+        per_row = per_row - (adv * logq).mean(0)
+    return (per_row * weight.to(per_row.dtype)).mean()
+
+
+def margin_loss(logits, mask, label, avoid, weight, nats):
+    """On the rows with an answer to avoid (>= 0): weight * max(0, nats - (log p(label) - log p(avoid))), summed and
+    divided by the batch size."""
+    from laya.train import _MASKED
+
+    rows = (avoid >= 0).nonzero(as_tuple=True)[0]
+    if not len(rows):
+        return logits.sum() * 0
+    logp = torch.log_softmax(logits[rows].float().masked_fill(~mask[rows], _MASKED), -1)
+    gap = (logp.gather(1, label[rows, None]) - logp.gather(1, avoid[rows, None]))[:, 0]
+    return (weight[rows].float() * torch.relu(nats - gap)).sum() / len(logits)
 
 
 def contrast_loss(model, batch, feats, logits, margin):
@@ -362,9 +418,26 @@ def main():
         if short:
             raise SystemExit("no pose for every frame of %d rows, e.g. %s" % (len(short), short[:3]))
         print("poses by dead reckoning for %d episodes" % len(poses), flush=True)
+    signals = None
+    if args.stop_weight != 1.0 or args.false_stop_weight != 1.0 or args.stop_margin > 0 or args.turn_margin > 0:
+        folder = args.distances or args.progress
+        table = T.load_progress(folder, [e[0] for e in args.extra]) if folder else None
+        wrong = {}
+        for name, ann, *_ in args.extra:
+            wrong.update(T.disagreements(os.path.join(os.path.dirname(ann), "episodes.jsonl"), name, table,
+                                         args.turn_degrees))
+        signals = T.dagger_signals(train_rows, wrong, args.stop_weight, args.false_stop_weight, args.stop_margin,
+                                   args.turn_margin)
+        kinds = Counter(wrong[r.key][0] for r in train_rows if r.key in wrong)
+        print("DAgger signals: stop rows x%.2f (%d), false stops x%.2f (%d), overshoots %d, missed turns %d "
+              "(>= %.0f deg); margin stop %.2f, turn %.2f, %.2f nats%s" % (
+                  args.stop_weight, sum(r.label == STOP for r in train_rows), args.false_stop_weight,
+                  kinds["false_stop"], kinds["overshoot"], kinds["missed_turn"], args.turn_degrees, args.stop_margin,
+                  args.turn_margin, args.margin_nats,
+                  "" if table else "; no distances, so no false stops before round 3"), flush=True)
     train_set = D.NavDataset(train_rows, roots, tok, cfg, augment=True, mirror_prob=args.mirror,
                              teacher=teacher, alpha=args.alpha, negative=negative, negative_prob=args.contrast_prob,
-                             poses=poses)
+                             poses=poses, signals=signals)
     match_val, aux = None, []
     if args.match_frac > 0:
         train_routes, val_routes = T.routes_from_rows(base_rows), T.routes_from_rows(val_rows)
@@ -465,11 +538,16 @@ def main():
                 feats = batch["feats"] if "feats" in batch else model.encode_frames(batch["pixels"])
                 logits = model(batch, feats=feats)
             mask = batch["marker_mask"]
-            if args.loss == "rlcd":
-                frac = step / max(1, total - 1)
-                loss = rlcd_loss(logits, batch["target"], mask, qtype, args.sigma[0] + (args.sigma[1] - args.sigma[0]) * frac)
+            sigma = args.sigma[0] + (args.sigma[1] - args.sigma[0]) * step / max(1, total - 1)
+            if signals is None:
+                loss = (rlcd_loss(logits, batch["target"], mask, qtype, sigma) if args.loss == "rlcd"
+                        else soft_ce_loss(logits, batch["target"], mask))
             else:
-                loss = soft_ce_loss(logits, batch["target"], mask)
+                loss = weighted_loss(logits, batch["target"], mask, qtype, batch["weight"],
+                                     sigma if args.loss == "rlcd" else None)
+                if args.stop_margin > 0 or args.turn_margin > 0:
+                    loss = loss + margin_loss(logits, mask, batch["label"], batch["avoid"], batch["margin"],
+                                              args.margin_nats)
             if args.contrast > 0 and "neg_rows" in batch:
                 with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
                     c_loss, c_gap = contrast_loss(model, batch, feats, logits, args.contrast_margin)

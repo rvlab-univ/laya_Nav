@@ -404,3 +404,66 @@ def progress_metrics(labels: Sequence[int], probs: np.ndarray) -> Dict:
             "recall": {PROGRESS_KEYS[j]: float((pred[labels == j] == j).mean()) for j in range(k)
                        if (labels == j).any()},
             "confusion": confusion.tolist()}
+
+
+# ------------------------------------------------------------------------------ DAgger signals
+
+def disagreements(episodes_jsonl: str, source: str, progress: Optional[Dict[str, Tuple[float, List[float]]]] = None,
+                  turn_degrees: float = 30.0) -> Dict[str, Tuple[str, int]]:
+    """The decisions of a DAgger round where the student's answer was wrong in a way that matters, as
+    `{row key: (kind, its answer)}`:
+    "overshoot": the expert stops and the student moves on;
+    "false_stop": the student stops more than VLN-CE's success radius from the goal and the expert moves on (a stop
+    inside the radius ends the episode as a success, so it is not one; where the distance is not known, no "dist" in
+    the rollout and no `progress` replay (`load_progress`), the stop is left out);
+    "missed_turn": neither stops, and after the student's answer (the row's "what_if", collect_dagger.py --what_if)
+    the agent faces the expert's waypoint at least `turn_degrees` worse than after the expert's: going straight
+    where the expert turns, or turning the wrong way."""
+    from .questions import GOAL_RADIUS, STOP
+
+    out = {}
+    with open(episodes_jsonl) as f:
+        for line in f:
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            replay = (progress or {}).get("%s:%s" % (source, rec["episode_id"]))
+            for d in rec["rows"]:
+                student, label = d.get("student"), d["label"]
+                if student is None or student == label:
+                    continue
+                key = "%s:%s-%d" % (source, rec["episode_id"], d["step"])
+                if label == STOP:
+                    out[key] = ("overshoot", student)
+                elif student == STOP:
+                    dist = d.get("dist")
+                    if dist is None and replay is not None and d["frames"] - 1 < len(replay[1]):
+                        dist = replay[1][d["frames"] - 1]
+                    if dist is not None and dist > GOAL_RADIUS:
+                        out[key] = ("false_stop", student)
+                else:
+                    w = d.get("what_if") or {}
+                    s, e = w.get("student", {}).get("turn_target"), w.get("expert", {}).get("turn_target")
+                    if s is not None and e is not None and s - e >= turn_degrees:
+                        out[key] = ("missed_turn", student)
+    return out
+
+
+def dagger_signals(rows: Sequence[D.Row], wrong: Dict[str, Tuple[str, int]], stop_weight: float = 1.0,
+                   false_stop_weight: float = 1.0, stop_margin: float = 0.0,
+                   turn_margin: float = 0.0) -> Dict[str, Tuple[float, int, float]]:
+    """`{row key: (loss weight, answer to push below the label or -1, weight of that margin)}` for
+    lightnav.data.NavDataset: rows whose label is stop weigh `stop_weight`, the student's false stops
+    (`disagreements`) `false_stop_weight`; overshoots and false stops get the margin `stop_margin`, missed turns
+    `turn_margin`. Only rows that differ from (1, -1, 0) are listed."""
+    from .questions import STOP
+
+    out = {}
+    for r in rows:
+        kind, student = wrong.get(r.key, (None, -1))
+        weight = stop_weight if r.label == STOP else (false_stop_weight if kind == "false_stop" else 1.0)
+        margin = turn_margin if kind == "missed_turn" else (stop_margin if kind is not None else 0.0)
+        avoid = student if margin > 0 else -1
+        if weight != 1.0 or avoid >= 0:
+            out[r.key] = (weight, avoid, margin if avoid >= 0 else 0.0)
+    return out

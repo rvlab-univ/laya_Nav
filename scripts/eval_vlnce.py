@@ -54,6 +54,10 @@ def parse_args():
     p.add_argument("--part", choices=("val_unseen", "val_seen", "train"), default="val_unseen",
                    help="which episodes: val_unseen is the test set of the paper; pick checkpoints and thresholds "
                         "on val_seen or train episodes, never on val_unseen")
+    p.add_argument("--held", action="store_true",
+                   help="with --part train: only the training episodes of the held-out scenes (--held_split), which "
+                        "no student trains on or drives in DAgger rounds: a development set next to val_seen")
+    p.add_argument("--held_split", default=os.path.join(ROOT, "splits", "val_scenes.json"))
     p.add_argument("--episodes", type=int, default=None, help="evaluate a fixed random subset of this size")
     p.add_argument("--seed", type=int, default=0, help="seed of the subset")
     p.add_argument("--scenes_dir", default=os.path.join(ROOT, "data", "scene_datasets"))
@@ -189,6 +193,12 @@ def main():
     out = os.path.abspath(args.out)
 
     ids = episode_ids(cfg, args.part)
+    if args.held:
+        if args.part != "train":
+            raise SystemExit("--held picks training episodes: give --part train")
+        with open(args.held_split) as f:
+            held = set(json.load(f)["val_episodes"][args.split])
+        ids = [e for e in ids if e in held]
     subset_file = os.path.join(out, "subset.json")
     if os.path.exists(subset_file):
         with open(subset_file) as f:
