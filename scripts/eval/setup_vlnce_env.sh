@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# VLN-CE evaluation environment on the lab PC: Python 3.8, habitat-sim 0.1.7 (headless, prebuilt), habitat-lab
+# VLN-CE evaluation environment (lab PC, and the server for driving and DAgger collection): Python 3.8, habitat-sim 0.1.7 (headless, prebuilt), habitat-lab
 # v0.1.7 (submodule third_party/habitat-lab), NaVILA's habitat_extensions and its dependencies, CPU torch.
 #   bash scripts/eval/setup_vlnce_env.sh > logs/setup_vlnce.log 2>&1
 # The student model does not run here (scripts/eval_vlnce.py asks lightnav/server.py over HTTP), so torch is CPU only.
@@ -7,13 +7,18 @@
 set -eo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ENV="${ENV:-$ROOT/env_vlnce}"
-export CONDA_PKGS_DIRS="${CONDA_PKGS_DIRS:-/mnt/storage/laya_work/conda_pkgs}"   # keep the small system disk free
+[ -d /mnt/storage/laya_work ] && export CONDA_PKGS_DIRS="${CONDA_PKGS_DIRS:-/mnt/storage/laya_work/conda_pkgs}"   # lab PC: keep the small system disk free
 
 eval "$(conda shell.bash hook)"
 git -C "$ROOT" submodule update --init third_party/habitat-lab NaVILA
 [ -x "$ENV/bin/python" ] || conda create -y -q -p "$ENV" python=3.8
 python_has() { "$ENV/bin/python" -c "import $1" 2>/dev/null; }
-python_has habitat_sim || conda install -y -q -p "$ENV" -c aihabitat -c conda-forge habitat-sim=0.1.7 headless
+# the headless (EGL) build by name: "habitat-sim=0.1.7 headless" gives the display (GLX) build, which needs $DISPLAY
+# (the lab PC has one; the server does not)
+python_has habitat_sim || conda install -y -q -p "$ENV" -c aihabitat -c conda-forge \
+    "habitat-sim=0.1.7=py3.8_headless_linux_856d4b08c1a2632626bf0d205bf46471a99502b7" headless
+# habitat-sim's bindings need libOpenGL.so.0, which the lab PC has from the system and the server does not
+[ -e "$ENV/lib/libOpenGL.so.0" ] || conda install -y -q -p "$ENV" -c conda-forge --freeze-installed libopengl
 
 PIP=("$ENV/bin/python" -m pip install -q)
 # habitat-sim 0.1.7 uses np.float, removed in numpy 1.24

@@ -23,6 +23,7 @@ Output, in NaVILA's format so scripts/cache_features.py and scripts/train.py --e
     <out>/episodes.jsonl         one line per finished rollout: its decisions and how it ended; from round 3 on each
                                  decision also has "dist" (geodesic metres to the goal), "pos" (x y z) and "beta";
                                  with --what_if the decisions where the student disagreed also have "what_if"
+    <out>/episodes.<k>.jsonl     the same from worker k of --shard k/n, until --merge moves them into episodes.jsonl
     <out>/annotations.json       the samples, with NaVILA's copies (stop x3, 30 / 45 degree turns x2)
     <out>/frames/<episode>/frame_<i>.jpg
 
@@ -33,6 +34,7 @@ Output, in NaVILA's format so scripts/cache_features.py and scripts/train.py --e
 """
 import argparse
 import collections
+import glob
 import json
 import os
 import random
@@ -132,12 +134,51 @@ def annotation_rows(record, balance=True):
     return out
 
 
+def records_file(out, shard):
+    """Where worker k of n writes its rollouts: one file each, so parallel workers never append to the same file."""
+    k, n = shard
+    return os.path.join(out, "episodes.jsonl" if n == 1 else "episodes.%d.jsonl" % k)
+
+
 def read_records(out):
+    records = []
+    for path in [os.path.join(out, "episodes.jsonl"), *sorted(glob.glob(os.path.join(out, "episodes.*.jsonl")))]:
+        if os.path.exists(path):
+            with open(path) as f:
+                records += [json.loads(line) for line in f if line.strip()]
+    return records
+
+
+def merge_shards(out):
+    """Move the workers' rollouts into episodes.jsonl (run when no worker is writing)."""
+    shards = sorted(glob.glob(os.path.join(out, "episodes.*.jsonl")))
+    if not shards:
+        return
     path = os.path.join(out, "episodes.jsonl")
-    if not os.path.exists(path):
-        return []
-    with open(path) as f:
-        return [json.loads(line) for line in f if line.strip()]
+    seen = set()
+    if os.path.exists(path):
+        with open(path) as f:
+            seen = {json.loads(line)["episode_id"] for line in f if line.strip()}
+    with open(path, "a") as f:
+        for shard in shards:
+            with open(shard) as g:
+                for line in g:
+                    if not line.strip():
+                        continue
+                    eid = json.loads(line)["episode_id"]
+                    if eid not in seen:
+                        seen.add(eid)
+                        f.write(line.rstrip("\n") + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    for shard in shards:
+        os.remove(shard)
+
+
+def shard_of(episodes, done, shard):
+    """Worker k of n drives every n-th episode of the round's set, counted from k, that is not done yet."""
+    k, n = shard
+    return [e for i, e in enumerate(episodes) if i % n == k and e not in done]
 
 
 def write_annotations(out):
@@ -287,7 +328,20 @@ def main():
     p.add_argument("--what_if", action="store_true",
                    help="where the student's answer differs, try it and the expert's in the simulator and keep both "
                         "outcomes (docs/plan_v2/1_dagger.md, 7)")
+    p.add_argument("--shard", default="0/1", help="k/n: worker k of n parallel workers (scripts/dagger_round.sh WORKERS)")
+    p.add_argument("--merge", action="store_true",
+                   help="only move the workers' rollouts into episodes.jsonl and rewrite annotations.json and summary.json")
     args = p.parse_args()
+    out = args.out if os.path.isabs(args.out) else os.path.join(ROOT, args.out)
+    if args.merge:
+        merge_shards(out)
+        report(out, *write_annotations(out))
+        return
+    try:
+        shard = tuple(int(x) for x in args.shard.split("/"))
+        assert len(shard) == 2 and 0 <= shard[0] < shard[1]
+    except (ValueError, AssertionError):
+        p.error("--shard must be k/n with 0 <= k < n")
     if (args.beta is None) == (args.alpha is None):
         p.error("give one of --beta and --alpha")
     if args.alpha is not None and not 0 < args.alpha < 1:
@@ -295,7 +349,6 @@ def main():
     expert_only = args.alpha is None and args.beta >= 1
     driver = "beta %.3f" % args.beta if args.alpha is None else "adaptive beta, alpha %.2f" % args.alpha
 
-    out = args.out if os.path.isabs(args.out) else os.path.join(ROOT, args.out)
     os.makedirs(os.path.join(out, "frames"), exist_ok=True)
     navila = navila_episodes(args.ann)
     with open(args.split) as f:
@@ -321,15 +374,19 @@ def main():
         config = {"beta": args.beta, "alpha": args.alpha, "seed": args.seed, "student": student, "what_if": args.what_if,
                   "split": os.path.basename(args.split),
                   "max_frames": "min(%d, 2 x NaVILA's frames + 30)" % MAX_FRAMES, "episodes": chosen}
-        with open(config_file, "w") as f:
+        tmp = "%s.%d.tmp" % (config_file, os.getpid())    # parallel workers may all write it: the same content
+        with open(tmp, "w") as f:
             json.dump(config, f)
+        os.replace(tmp, config_file)
     done = {rec["episode_id"] for rec in read_records(out)}
-    todo = [e for e in config["episodes"] if e not in done]
-    print("%s, student %s: %d rollouts, %d done, %d to go%s" % (
+    todo = shard_of(config["episodes"], done, shard)
+    print("%s, student %s: %d rollouts, %d done, %d to go%s%s" % (
         driver, (student or {}).get("ckpt"), len(config["episodes"]), len(done), len(todo),
+        " in worker %d of %d" % (shard[0], shard[1]) if shard[1] > 1 else "",
         ", %d in this run" % min(len(todo), args.limit) if args.limit else ""), flush=True)
     if not todo:
-        write_annotations(out)
+        if shard[1] == 1:
+            write_annotations(out)
         sys.exit(3)
     todo = todo[:args.limit] if args.limit else todo
 
@@ -342,7 +399,7 @@ def main():
     eargs = SimpleNamespace(scenes_dir=args.scenes_dir, gpu=args.gpu, turn_angle=None)
     env = habitat.Env(config=E.make_config(eargs, E.SPLITS["r2r"], todo, "train").TASK_CONFIG)
     started, new, same = time.time(), [], 0
-    with open(os.path.join(out, "episodes.jsonl"), "a") as f:
+    with open(records_file(out, shard), "a") as f:
         for k in range(len(env.episodes)):
             obs = env.reset()
             ep = env.current_episode
@@ -374,9 +431,13 @@ def main():
                           s["driven_by_student"], s["student_agrees"], s["student_agrees_off_path"],
                           s["ended_by_stop"], s["ended_within_3m"]), flush=True)
     env.close()
-    records, rows = write_annotations(out)
     if expert_only:
         print("beta 1: %d of %d rollouts are NaVILA's annotations decision for decision" % (same, len(new)), flush=True)
+    if shard[1] == 1:                      # parallel workers leave annotations.json and summary.json to --merge
+        report(out, *write_annotations(out))
+
+
+def report(out, records, rows):
     s = summary(records)
     with open(os.path.join(out, "summary.json"), "w") as f:
         json.dump(s, f, indent=2)

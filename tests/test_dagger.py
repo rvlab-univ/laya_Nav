@@ -245,3 +245,30 @@ def test_what_if_tries_the_disagreeing_answers_and_changes_nothing(tmp_path):
     assert tried["student"]["dist_target"] == 4.75                # the expert's target here is the goal
     stop = rows[2]["what_if"]                                   # at 0.25 m: a stop stays where it is
     assert stop["student"]["dist"] == 4.75 and stop["student"]["moved"] == 0.0 and stop["expert"]["dist"] == 4.25
+
+
+def test_parallel_workers_split_the_round_and_merge_into_one_record_file(tmp_path):
+    c = _collector()
+    episodes = [str(i) for i in range(10)]
+    shares = [c.shard_of(episodes, {"4"}, (k, 3)) for k in range(3)]
+    assert sorted(e for share in shares for e in share) == [e for e in episodes if e != "4"]
+    assert not set(shares[0]) & set(shares[1]) and not set(shares[1]) & set(shares[2])
+    assert c.shard_of(episodes, set(), (0, 1)) == episodes
+
+    out = str(tmp_path)
+    assert c.records_file(out, (0, 1)) == os.path.join(out, "episodes.jsonl")
+    rec = lambda e: {"episode_id": e, "rows": [_decision(0, 1, STOP, STOP, "expert")], "frames": 1}
+    with open(c.records_file(out, (0, 1)), "w") as f:
+        f.write(json.dumps(rec("0")) + "\n")
+    for k, share in enumerate([["1", "2"], ["3"]]):
+        with open(c.records_file(out, (k, 2)), "w") as f:
+            f.writelines(json.dumps(rec(e)) + "\n" for e in share)
+    with open(c.records_file(out, (1, 2)), "a") as f:        # a rollout already merged before is not doubled
+        f.write(json.dumps(rec("0")) + "\n")
+    assert sorted(r["episode_id"] for r in c.read_records(out)) == ["0", "0", "1", "2", "3"]
+
+    c.merge_shards(out)
+    assert sorted(os.listdir(out)) == ["episodes.jsonl"]
+    assert sorted(r["episode_id"] for r in c.read_records(out)) == ["0", "1", "2", "3"]
+    c.merge_shards(out)
+    assert len(c.read_records(out)) == 4
