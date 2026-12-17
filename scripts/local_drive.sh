@@ -15,6 +15,9 @@
 # together (r2r_dev). Same-machine comparisons only: the same checkpoint on the lab PC and on the server flips the
 # outcome of 1 in 6 episodes (2026-12-17). Never val_unseen.
 #   SET=dev BASE=F_full bash scripts/local_drive.sh F_full_dd_pose
+# SET=unseen drives every val_unseen episode (r2r_unseen_all, 1,839), the number to report; compare only with a BASE
+# driven on the same machine.
+#   SET=unseen BASE=F_full bash scripts/local_drive.sh F_d3_sig
 # THREADS (default: CPU cores / 2, the cgroup quota on the server) limits each process's torch / OpenMP threads; with
 # several drives at once give each THREADS = cores / (2 x drives), or they crowd each other off the CPU.
 set -u
@@ -44,6 +47,8 @@ for _ in $(seq 1 100); do
 done
 if [ "$SET" = dev ]; then
     DRIVES=("val_seen r2r_valseen_all" "train r2r_held --held") SUBS=(r2r_dev)
+elif [ "$SET" = unseen ]; then
+    DRIVES=("val_unseen r2r_unseen_all") SUBS=(r2r_unseen_all)
 else
     DRIVES=("val_seen r2r_valseen_$SEEN --episodes $SEEN" "val_unseen r2r_100 --episodes 100") SUBS=("r2r_valseen_$SEEN" r2r_100)
 fi
